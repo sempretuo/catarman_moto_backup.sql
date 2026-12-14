@@ -1,4 +1,5 @@
 require('dotenv').config();
+const jwt = require('jsonwebtoken');
 const { initRedis, getCache, setCache, invalidateCache } = require('./redisClient');
 const { initRabbitMQ, publishReservationEvent } = require('./rabbitClient');
 const express = require('express');
@@ -10,6 +11,37 @@ app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 
 const MOTORCYCLES_CACHE_KEY = 'motorcycles:all';
+const JWT_SECRET = process.env.JWT_SECRET || 'catarmanmoto-dev-secret-change-in-prod';
+const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '24h';
+
+function signAuthToken(payload) {
+  return jwt.sign(payload, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN });
+}
+
+function verifyToken(req, res, next) {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+  if (!token) {
+    return res.status(401).json({ message: 'Missing authorization token' });
+  }
+
+  try {
+    req.user = jwt.verify(token, JWT_SECRET);
+    return next();
+  } catch (err) {
+    return res.status(403).json({ message: 'Invalid or expired JWT token' });
+  }
+}
+
+function requireRole(...allowedRoles) {
+  return (req, res, next) => {
+    if (!req.user || !allowedRoles.includes(req.user.role)) {
+      return res.status(403).json({ message: 'Forbidden: insufficient role permissions' });
+    }
+    return next();
+  };
+}
 
 const useSsl =
   process.env.DB_SSL === 'true' ||
@@ -197,9 +229,12 @@ app.post('/api/auth/register', async (req, res) => {
       status: 'Active',
     };
 
+    const token = signAuthToken({ sub: id, email, role });
+
     res.status(201).json({
       message: 'Account created',
-      token: `token-${id}`,
+      token,
+      tokenType: 'Bearer',
       user: userRecord,
     });
   } catch (err) {
@@ -231,8 +266,16 @@ app.post('/api/auth/login', async (req, res) => {
       return res.status(401).json({ message: 'Invalid email or password.' });
     }
 
+    const role = dbUser.role || 'customer';
+    const token = signAuthToken({
+      sub: dbUser.id,
+      email: dbUser.email,
+      role,
+    });
+
     return res.json({
-      token: `token-${dbUser.id}`,
+      token,
+      tokenType: 'Bearer',
       user: {
         id: dbUser.id,
         fullName: dbUser.full_name,
@@ -247,7 +290,7 @@ app.post('/api/auth/login', async (req, res) => {
         restrictionCode: dbUser.restriction_code,
         idExpiryDate: dbUser.id_expiry_date,
         verificationStatus: dbUser.verification_status,
-        role: dbUser.role || 'customer',
+        role,
         status: dbUser.status || 'Active',
       },
     });
@@ -267,12 +310,20 @@ app.post('/api/auth/admin/login', async (req, res) => {
       return res.status(401).json({ message: 'Invalid admin email or password.' });
     }
 
+    const adminEmail = email || 'admin@catarmanmoto.ph';
+    const token = signAuthToken({
+      sub: 'ADMIN-001',
+      email: adminEmail,
+      role: 'admin',
+    });
+
     res.json({
-      adminToken: 'admin-session-token',
-      token: 'admin-session-token',
+      adminToken: token,
+      token,
+      tokenType: 'Bearer',
       user: {
         fullName: 'System Admin',
-        email: email || 'admin@catarmanmoto.ph',
+        email: adminEmail,
         role: 'admin',
       },
     });
@@ -282,12 +333,8 @@ app.post('/api/auth/admin/login', async (req, res) => {
   }
 });
 
-app.get('/api/auth/me', (req, res) => {
-  const authHeader = req.headers.authorization || '';
-  if (!authHeader.startsWith('Bearer ')) {
-    return res.status(401).json({ message: 'Missing authorization token' });
-  }
-  res.json({ valid: true });
+app.get('/api/auth/me', verifyToken, (req, res) => {
+  res.json({ valid: true, user: req.user });
 });
 
 app.get('/api/users', async (req, res) => {
