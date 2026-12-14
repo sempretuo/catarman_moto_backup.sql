@@ -521,7 +521,7 @@ app.delete('/api/motorcycles/:id', async (req, res) => {
 
 // --- RESERVATION ENDPOINTS ---
 
-app.post('/api/reservations', async (req, res) => {
+app.post('/api/reservations', verifyToken, async (req, res) => {
   try {
     const r = req.body;
     await pool.query(
